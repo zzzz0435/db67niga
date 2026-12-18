@@ -166,6 +166,8 @@ def selftest(argv: list[str]) -> str:
 
 
 if __name__ == "__main__":
+    if sys.stdout:  # Windows 主控台預設不是 UTF-8，印中文會出錯
+        sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
         print(selftest(sys.argv[2:]))
         print("SELFTEST OK")

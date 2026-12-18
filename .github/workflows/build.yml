@@ -17,6 +17,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: 安裝 Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -sL -o $env:RUNNER_TEMP\vulkan.exe https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe
+          & $env:RUNNER_TEMP\vulkan.exe --accept-licenses --default-answer --confirm-command install
+      - name: 編譯 whisper.cpp（Vulkan）
+        shell: pwsh
+        run: ./build_whisper.ps1
       - name: 安裝套件
         run: pip install -r requirements.txt pyinstaller
       - name: 核心自我測試（Python）
@@ -24,8 +32,8 @@ jobs:
       - name: 打包 exe
         run: >
           pyinstaller --noconfirm --windowed --name FloatRec
-          --collect-all faster_whisper --collect-all ctranslate2 --collect-data opencc
-          --add-data "../shared;shared" app.py
+          --collect-data opencc
+          --add-data "../shared;shared" --add-data "whisper;whisper" app.py
       - name: exe 自我測試
         shell: pwsh
         run: |

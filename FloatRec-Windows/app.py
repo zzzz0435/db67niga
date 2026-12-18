@@ -33,7 +33,9 @@ HOTKEY_TEXT = "Ctrl+Alt+Space"
 class Track:
     """一條錄音軌：轉成 16kHz 單聲道寫進 wav；沒聲音時 loopback 不送資料，要自己補靜音才不會錯位。"""
 
-    def __init__(self, path: Path, src_rate: int, channels: int, t0: float):
+    def __init__(self, path: Path, src_rate: int, channels: int, t0: float, sink=None):
+        self.path = path
+        self.sink = sink  # 即時字幕：sink(樣本位置, 16kHz float 音訊)
         self.wav = wave.open(str(path), "wb")
         self.wav.setnchannels(1)
         self.wav.setsampwidth(2)
@@ -56,6 +58,8 @@ class Track:
                 self.wav.writeframes(np.zeros(gap, np.int16).tobytes())
                 self.written += gap
             self.wav.writeframes(np.clip(y, -32768, 32767).astype(np.int16).tobytes())
+            if self.sink:
+                self.sink(self.written, y / 32768)
             self.written += len(y)
 
     def close(self):
@@ -70,9 +74,18 @@ class Recorder:
         self.pa = None
         self.streams = []
         self.tracks = []
+        self.t0 = 0.0
 
-    def start(self, include_mic: bool):
+    def start(self, include_mic: bool, sink=None):
+        shutil.rmtree(TMP, ignore_errors=True)  # 上次失敗留下的 wav 不能混進這次
         TMP.mkdir(parents=True, exist_ok=True)
+        try:
+            self._open(include_mic, sink)
+        except Exception:
+            self.stop()  # 開到一半失敗：關掉已經開的串流，不然下次錄音會疊上舊的軌
+            raise
+
+    def _open(self, include_mic: bool, sink):
         self.pa = pyaudio.PyAudio()
         wasapi = self.pa.get_host_api_info_by_type(pyaudio.paWASAPI)
         speaker = self.pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
@@ -89,30 +102,38 @@ class Recorder:
                 devices.append(("mic", self.pa.get_device_info_by_index(wasapi["defaultInputDevice"])))
             except Exception:
                 pass  # 沒有麥克風就只錄系統聲音
-        t0 = time.monotonic()
+        self.t0 = t0 = time.monotonic()
         for name, dev in devices:
             rate, ch = int(dev["defaultSampleRate"]), max(1, int(dev["maxInputChannels"]))
-            track = Track(TMP / f"{name}.wav", rate, ch, t0)
+            track = Track(TMP / f"{name}.wav", rate, ch, t0, sink)
 
             def callback(data, frames, info, status, track=track):
                 track.push(data)
                 return (None, pyaudio.paContinue)
 
-            stream = self.pa.open(format=pyaudio.paInt16, channels=ch, rate=rate, input=True,
-                                  input_device_index=dev["index"], frames_per_buffer=rate // 10,
-                                  stream_callback=callback)
             self.tracks.append(track)
+            try:
+                stream = self.pa.open(format=pyaudio.paInt16, channels=ch, rate=rate, input=True,
+                                      input_device_index=dev["index"], frames_per_buffer=rate // 10,
+                                      stream_callback=callback)
+            except Exception:
+                if name == "system":
+                    raise
+                continue  # 麥克風被隱私設定擋住或被佔用 → 只錄系統聲音
             self.streams.append(stream)
 
     def stop(self) -> list[Path]:
         for s in self.streams:
-            s.stop_stream()
-            s.close()
+            try:
+                s.stop_stream()
+                s.close()
+            except Exception:
+                pass  # 裝置錄到一半被拔掉時會丟錯，wav 還是要收尾
         for t in self.tracks:
             t.close()
         if self.pa:
             self.pa.terminate()
-        files = [p for p in (TMP / "system.wav", TMP / "mic.wav") if p.exists() and p.stat().st_size > 44]
+        files = [t.path for t in self.tracks if t.path.exists() and t.path.stat().st_size > 44]
         self.streams, self.tracks, self.pa = [], [], None
         return files
 
@@ -135,6 +156,8 @@ def hotkey_thread(events: queue.Queue):
 
 class App:
     BG, FG = "#2b2b2e", "#f2f2f2"
+    W, H = 250, 48  # 平常
+    CW, CH = 400, 106  # 錄音中（含字幕）
 
     def __init__(self):
         self.settings = self.load_settings()
@@ -143,22 +166,30 @@ class App:
         self.recording = False
         self.busy = False
         self.started = 0.0
-        self.model = None
+        self.whisper = None  # whisper-server（模型常駐顯示卡），程式一開就在背景載入
+        self.whisper_done = threading.Event()
+        self.live = None
+        self.live_thread = None
+        self.live_error = None
 
         self.root = root = tk.Tk()
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         root.configure(bg=self.BG)
         x, y = self.settings.get("pos", (root.winfo_screenwidth() - 280, 40))
-        root.geometry(f"250x48+{x}+{y}")
+        root.geometry(f"{self.W}x{self.H}+{x}+{y}")
 
         self.btn = tk.Canvas(root, width=36, height=36, bg=self.BG, highlightthickness=0, cursor="hand2")
         self.btn.place(x=7, y=6)
         self.btn.bind("<Button-1>", lambda e: self.toggle())
         self.label = tk.Label(root, bg=self.BG, fg=self.FG, font=("Microsoft JhengHei UI", 10, "bold"), anchor="w")
         self.label.place(x=50, y=13, width=192)
+        # 錄音時視窗往下展開，顯示最新兩句即時字幕
+        self.caption = tk.Label(root, bg=self.BG, fg="#d8d8d8", font=("Microsoft JhengHei UI", 10),
+                                anchor="nw", justify="left", wraplength=self.CW - 24)
+        self.caption.place(x=12, y=self.H, width=self.CW - 24, height=self.CH - self.H - 6)
 
-        for w in (root, self.label):
+        for w in (root, self.label, self.caption):
             w.bind("<ButtonPress-1>", self.drag_start)
             w.bind("<B1-Motion>", self.drag_move)
             w.bind("<ButtonRelease-1>", lambda e: self.save_settings())
@@ -174,7 +205,20 @@ class App:
 
         self.set_idle(f"{HOTKEY_TEXT} 開始錄會議")
         threading.Thread(target=hotkey_thread, args=(self.events,), daemon=True).start()
+        threading.Thread(target=self.load_whisper, daemon=True).start()
         root.after(100, self.poll)
+
+    def load_whisper(self):
+        try:
+            self.whisper = core.Whisper(status=lambda t: self.events.put(("status", t)))
+            self.events.put(("ready", self.whisper.device))
+        except Exception as e:
+            self.events.put(("status", f"轉文字引擎載入失敗：{e}"))
+        finally:
+            self.whisper_done.set()
+
+    def resize(self, w: int, h: int):
+        self.root.geometry(f"{w}x{h}+{self.root.winfo_x()}+{self.root.winfo_y()}")
 
     # --- 設定、拖曳、選單
     def load_settings(self) -> dict:
@@ -203,7 +247,10 @@ class App:
 
     def quit(self):
         if self.recording:
+            self.recording = False
             self.recorder.stop()
+        if self.whisper:
+            self.whisper.close()
         self.save_settings()
         self.root.destroy()
 
@@ -241,6 +288,14 @@ class App:
                     self.set_busy(val) if self.busy else self.set_idle(val)
                 elif kind == "done":
                     self.done(*val)
+                elif kind == "caption":
+                    self.captions = (getattr(self, "captions", []) + [val])[-2:]
+                    self.caption.config(text="\n".join(self.captions))
+                elif kind == "ready":
+                    if not self.recording and not self.busy:
+                        self.set_idle(f"✓ 轉文字用 {val}", "#30d158")
+                        self.root.after(4000, lambda: (not self.recording and not self.busy)
+                                        and self.set_idle(f"{HOTKEY_TEXT} 開始錄會議"))
         except queue.Empty:
             pass
         if self.recording:
@@ -254,26 +309,49 @@ class App:
         self.stop() if self.recording else self.start()
 
     def start(self):
+        self.live, self.live_error, self.captions = core.Live(lambda t: self.events.put(("caption", t))), None, []
         try:
-            self.recorder.start(self.mic_var.get())
+            self.recorder.start(self.mic_var.get(), sink=self.live.add)
         except Exception as e:
             self.set_idle(f"無法錄音：{e}", "#ff9f0a")
             return
         self.recording = True
         self.started = time.monotonic()
-        self.stamp = datetime.now().strftime("%Y-%m-%d %H.%M")
+        self.caption.config(text="（字幕會在講話停頓時出現）" if self.whisper else "（模型還在載入，停止後再轉文字）")
+        self.resize(self.CW, self.CH)
+        self.live_thread = threading.Thread(target=self.live_loop, args=(self.live, self.recorder.t0), daemon=True)
+        self.live_thread.start()
+        self.stamp = datetime.now().strftime("%Y-%m-%d %H.%M.%S")  # 同一分鐘錄兩次不會互相覆蓋
         self.draw_button("rec")
         self.label.config(fg="#ff6961")
+
+    def live_loop(self, live: core.Live, t0: float):
+        """錄音中：每 0.3 秒看一次，講話一停頓就把那段送去辨識。"""
+        while self.recording:
+            if self.whisper and not self.live_error:
+                try:
+                    upto = int((time.monotonic() - t0 - 0.5) * core.SR)  # 留 0.5 秒給還在路上的音訊
+                    while self.recording and live.step(upto, self.whisper):
+                        pass
+                except Exception as e:  # GPU 出錯：錄音照常，停止後改成整段重轉
+                    self.live_error = e
+                    self.events.put(("caption", f"（即時字幕中斷：{e}）"))
+            time.sleep(0.3)
 
     def stop(self):
         self.recording = False
         self.busy = True
+        self.resize(self.W, self.H)
         self.set_busy("輸出 mp3…")
-        files = self.recorder.stop()
-        threading.Thread(target=self.process, args=(files, self.stamp), daemon=True).start()
+        try:
+            files = self.recorder.stop()
+        except Exception as e:  # 不擋下來的話 busy 永遠是 True，按鈕就再也按不動
+            self.done(f"停止失敗：{e}", "#ff453a", None, "")
+            return
+        threading.Thread(target=self.process, args=(files, self.stamp, self.live), daemon=True).start()
 
-    def process(self, files: list[Path], stamp: str):
-        """在背景執行：混音 → mp3 → 逐字稿。"""
+    def process(self, files: list[Path], stamp: str, live: core.Live):
+        """在背景執行：混音 → mp3 → 把還沒轉的最後一段轉完。"""
         status = lambda t: self.events.put(("status", t))
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         mp3, txt = OUT_DIR / f"{stamp}.mp3", OUT_DIR / f"{stamp}.txt"
@@ -286,10 +364,17 @@ class App:
             self.events.put(("done", (f"輸出失敗：{e}", "#ff453a", None, "")))
             return
         try:
-            if self.model is None:
-                self.model = core.load_model(status=status)
-            status("轉文字中 0%")
-            text = core.transcribe(self.model, mix, progress=lambda p: status(f"轉文字中 {p}%"))
+            self.live_thread.join()
+            if not self.whisper_done.is_set():
+                status("等模型載入…")
+                self.whisper_done.wait()
+            if self.whisper is None:
+                raise RuntimeError("轉文字引擎沒有載入")
+            status("轉文字中…")
+            if self.live_error:
+                text = core.transcribe(self.whisper, mix)
+            else:
+                text = live.finish(self.whisper)
             txt.write_text(text, encoding="utf-8")
         except Exception as e:
             self.events.put(("done", ("mp3 已存，轉文字失敗", "#ff9f0a", mp3, "")))

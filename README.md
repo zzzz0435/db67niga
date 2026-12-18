@@ -4,8 +4,9 @@
 
 - **mp3**：電腦播放的聲音（會議對方）＋ 麥克風（自己，可關閉）混成一軌
 - **逐字稿 txt**：附時間戳的繁體中文，用本機 Whisper 轉寫，音檔不會上傳到任何地方
+- **即時字幕**（Windows 版）：錄音中就在視窗裡顯示最新兩句，按停止後幾秒內逐字稿就好
 
-檔案存在 `文件/FloatRec 會議錄音/`，檔名是開始錄音的時間，例如 `2026-12-18 23.05.mp3`。逐字稿同時會複製到剪貼簿。
+檔案存在 `文件/FloatRec 會議錄音/`，檔名是開始錄音的時間，例如 `2026-12-18 23.05.12.mp3`（含秒，同一分鐘錄兩次也不會互相覆蓋）。逐字稿同時會複製到剪貼簿。
 
 > 錄製線上會議前，請先告知其他與會者。
 
@@ -15,8 +16,9 @@ Mac 和 Windows 各有一個原生版本，兩邊**共用同一份辨識設定**
 
 ```
 FloatRec/            Mac 版（Swift）：懸浮視窗、ScreenCaptureKit 錄音、whisper.cpp（Metal GPU）
-FloatRec-Windows/    Windows 版（Python）：懸浮視窗、WASAPI 錄音、faster-whisper
-  core.py            混音、mp3、轉文字（不分平台，可在 Mac 上測試）
+FloatRec-Windows/    Windows 版（Python）：懸浮視窗、WASAPI 錄音、whisper.cpp（Vulkan GPU）、即時字幕
+  core.py            混音、mp3、轉文字、即時字幕的切段（不分平台）
+  build_whisper.ps1  編譯 whisper.cpp 的 whisper-server 到 whisper/（連同 VC++ 執行環境 DLL）
   app.py             視窗、錄音、快捷鍵（只能在 Windows 執行）
   tests/             自我測試用的音檔
 shared/              兩個版本共用的辨識設定（見下方「提升準確度」）
@@ -33,6 +35,7 @@ shared/              兩個版本共用的辨識設定（見下方「提升準�
 | 右鍵選單 | 打開錄音資料夾、同時錄我的麥克風、結束 | 同左 |
 
 - **只想錄對方（例如專門錄某位講者）**：右鍵取消「同時錄我的麥克風」，可以避免自己這邊的雜音混進去。
+- 麥克風打不開（被 Windows 隱私設定擋住或被別的程式佔用）時，會自動改成只錄系統聲音。
 - 視窗可以拖到任何位置，下次開啟會記住位置。
 
 ## 安裝
@@ -51,17 +54,25 @@ curl -L -o ~/Library/Application\ Support/FloatRec/ggml-large-v3-turbo.bin \
 
 ### Windows（Windows 10/11）
 
-**直接使用**：到 GitHub 的 **Actions** 分頁，打開最新一次成功的 build，下載 `FloatRec-Windows`，解壓縮後執行 `FloatRec.exe`。
+**直接使用**：到 GitHub 的 **Actions** 分頁，打開最新一次成功的 build，下載 `FloatRec-Windows`，解壓縮後執行 `FloatRec.exe`。exe 已經包含 whisper.cpp 和需要的 Visual C++ 執行環境，不用另外安裝 Python 或編譯工具；顯示卡只要驅動支援 Vulkan 就會自動加速（近幾年的 AMD、NVIDIA、Intel 顯示卡都支援）。
 
-**從原始碼執行**（Python 3.12）：
+**從原始碼執行**（Python 3.12）：先裝編譯工具，編譯一次 whisper.cpp，再執行。
 
-```bash
+```powershell
+winget install Kitware.CMake KhronosGroup.VulkanSDK
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 cd FloatRec-Windows
-pip install -r requirements.txt
-python app.py
+./build_whisper.ps1
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python app.py
 ```
 
-第一次轉文字時會自動下載模型（約 1.6GB）。有 NVIDIA 顯示卡會自動用 GPU，沒有的話用 CPU：一小時的會議大約要轉 10～20 分鐘。
+程式一打開就會在背景把模型載入顯示卡（第一次會先下載約 1.6GB 到 `~/.cache/FloatRec/`），載好後視窗會顯示用的是哪張顯示卡。轉文字用 whisper.cpp 的 Vulkan 版本，**AMD、NVIDIA、Intel 顯示卡都能用**；沒有可用的顯示卡就自動改用 CPU（會慢很多，即時字幕可能跟不上，但停止後還是會轉完）。
+
+**即時字幕**：錄音時視窗會往下展開，講話一停頓（約 0.4 秒），那一段就會送去辨識並顯示在視窗裡，同時累積成逐字稿，所以按停止後幾秒內逐字稿就好了。實測 AMD RX 9060 XT：字幕在一句話講完後約 1～2 秒出現。即時字幕目前只有 Windows 版有。
+
+如果錄音中顯示卡出錯，錄音會照常進行，停止後改成把整段重新轉一次。轉文字引擎的記錄在 `~/.cache/FloatRec/whisper-server.log`，載入失敗時可以看這裡。
 
 ## 提升準確度（針對特定講者）
 
@@ -86,14 +97,17 @@ python app.py
 
 - **改辨識效果** → 只改 `shared/`，兩個版本都會套用。
 - **改功能**（例如新增選單項目、改輸出格式）→ Mac 版和 Windows 版**都要改**，並保持兩邊行為一致。
-- **改 `core.py`** → 先在本機跑自我測試：
+- **改 `core.py`** → 先在本機跑自我測試（要先跑過一次 `build_whisper.ps1`）：
 
-  ```bash
+  ```powershell
   cd FloatRec-Windows
-  python core.py --selftest tests/system.wav tests/mic.wav --model base
+  .venv\Scripts\python core.py --selftest tests/system.wav tests/mic.wav --model base
   ```
+
+  自我測試也會檢查即時字幕的切段邏輯，並印出實際用的是哪張顯示卡。
 
   `base` 是小模型，只用來確認流程跑得通。它的準確度比實際使用的 `large-v3-turbo` 差，偶爾會漏句子，這是正常的。
 
-- **推送後** → GitHub Actions 會自動在 Windows 上跑測試、打包 exe（並用 exe 再跑一次自我測試），同時編譯 Mac 版。打包失敗時，到 Actions 分頁看錯誤訊息。
+- **推送後** → GitHub Actions 會自動在 Windows 上安裝 Vulkan SDK、編譯 whisper.cpp、跑測試、打包 exe（並用 exe 再跑一次自我測試），同時編譯 Mac 版。打包失敗時，到 Actions 分頁看錯誤訊息。CI 機器沒有顯示卡，所以那裡的測試是用 CPU 跑的。
+- **升級 whisper.cpp** → 改 `build_whisper.ps1` 裡的 `$ver`，刪掉 `build/whisper.cpp` 後重新執行。
 - 錄音檔、逐字稿和模型都不要 commit 進 repo。

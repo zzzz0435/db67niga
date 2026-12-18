@@ -8,3 +8,5 @@ FloatRec-Windows/dist/
 FloatRec-Windows/*.spec
 selftest.log
 *.mp3
+FloatRec-Windows/whisper/
+FloatRec-Windows/.venv/

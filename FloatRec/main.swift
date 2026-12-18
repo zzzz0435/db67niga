@@ -333,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         busy = true
         timer?.invalidate()
         setBusy("輸出 mp3…")
-        let name = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH.mm"; return f.string(from: startedAt) }()
+        let name = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH.mm.ss"; return f.string(from: startedAt) }()
         let mp3 = outDir.appendingPathComponent(name + ".mp3")
         let txt = outDir.appendingPathComponent(name + ".txt")
         Task.detached { [self] in

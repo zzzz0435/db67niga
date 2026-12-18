@@ -1,5 +1,4 @@
 numpy
-faster-whisper>=1.1
 lameenc
 opencc-python-reimplemented
 PyAudioWPatch; sys_platform == "win32"

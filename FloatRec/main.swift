@@ -460,6 +460,54 @@ func transcribeWithCLI(_ samples: [Float]) -> String? {
 
 // MARK: - 懸浮視窗
 
+/// 可以直接用滑鼠拖到其他 App 的檔案小方塊（例如拖進聊天視窗或上傳欄位）
+final class FileDragView: NSView, NSDraggingSource {
+    let icon = NSImageView()
+    let label = NSTextField(labelWithString: "")
+    var url: URL? {
+        didSet {
+            isHidden = url == nil
+            if let url {
+                let img = NSWorkspace.shared.icon(forFile: url.path)
+                img.size = NSSize(width: 18, height: 18)
+                icon.image = img
+            }
+        }
+    }
+
+    init(frame: NSRect, title: String) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+        icon.frame = NSRect(x: 5, y: 3, width: 18, height: 18)
+        addSubview(icon)
+        label.stringValue = title
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.frame = NSRect(x: 26, y: 4, width: frame.width - 30, height: 16)
+        addSubview(label)
+        toolTip = "按住拖到其他 App 或桌面"
+        isHidden = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {
+        guard let url else { return }
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        let img = NSWorkspace.shared.icon(forFile: url.path)
+        img.size = NSSize(width: 40, height: 40)
+        let p = convert(event.locationInWindow, from: nil)
+        item.setDraggingFrame(NSRect(x: p.x - 20, y: p.y - 20, width: 40, height: 40), contents: img)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+}
+
 final class Panel: NSPanel {
     override var canBecomeKey: Bool { false }   // 不搶會議軟體的焦點
 }
@@ -475,6 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var textPanel: Panel!
     let textView = NSTextView()
     let copyButton = NSButton(title: "複製", target: nil, action: nil)
+    let mp3Drag = FileDragView(frame: NSRect(x: 70, y: 158, width: 150, height: 24), title: "mp3（拖曳）")
     var lastText = ""
     var includeMic = UserDefaults.standard.object(forKey: "includeMic") as? Bool ?? true
     var recording = false
@@ -528,8 +577,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let title = NSTextField(labelWithString: "逐字稿")
         title.font = .systemFont(ofSize: 12, weight: .semibold)
         title.textColor = .secondaryLabelColor
-        title.frame = NSRect(x: 14, y: 162, width: 200, height: 18)
+        title.frame = NSRect(x: 14, y: 162, width: 50, height: 18)
         bg.addSubview(title)
+        bg.addSubview(mp3Drag)
 
         copyButton.bezelStyle = .rounded
         copyButton.controlSize = .small
@@ -689,6 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 live = lt
                 lastText = ""
+                mp3Drag.url = nil
                 showText("聆聽中…", placeholder: true)
                 button.image = symbol("stop.circle.fill", .systemRed)
                 label.textColor = .systemRed
@@ -769,6 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ok = !files.isEmpty && makeMP3(files, to: mp3)
             files.forEach { try? fm.removeItem(at: $0) }
             DispatchQueue.main.async {
+                if ok { self.mp3Drag.url = mp3 }
                 if !ok { self.done("mp3 儲存失敗", .systemRed) }
                 else if failed { self.done("mp3 已存，轉文字失敗", .systemOrange) }
                 else { self.done(text.isEmpty ? "✓ mp3 已存" : "✓ 已複製逐字稿", .systemGreen) }

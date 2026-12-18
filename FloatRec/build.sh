@@ -21,5 +21,11 @@ cat > $APP/Contents/Info.plist <<PLIST
 </dict></plist>
 PLIST
 mkdir -p $APP/Contents/Resources && cp -R ../shared $APP/Contents/Resources/
-codesign --force --sign - $APP
+# 有本機固定憑證就用它簽章（macOS 才會記得授權），沒有就用臨時簽章
+if security find-identity -p codesigning | grep -q "FloatRec Local Signing"; then
+  codesign --force --sign "FloatRec Local Signing" $APP
+else
+  codesign --force --sign - $APP
+  echo "提示：使用臨時簽章，每次重新編譯後都要重新授權（見 README）"
+fi
 echo "Built $(pwd)/$APP"

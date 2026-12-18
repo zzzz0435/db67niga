@@ -50,7 +50,30 @@ curl -L -o ~/Library/Application\ Support/FloatRec/ggml-large-v3-turbo.bin \
 ./FloatRec/build.sh && open FloatRec/FloatRec.app
 ```
 
-第一次錄音時要允許「螢幕與系統錄音」和「麥克風」權限。每次重新編譯後，macOS 可能會要求重新授權。
+第一次錄音時要允許「螢幕與系統錄音」和「麥克風」權限。
+
+**避免每次重新編譯都要重新授權（建議）**：macOS 是用簽章來辨認 App 的。用臨時簽章的話，每次編譯都會被當成新的 App。在自己的電腦上建立一次本機自簽憑證之後，`build.sh` 就會自動改用它：
+
+```bash
+cat > /tmp/fr.cfg <<'CFG'
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=FloatRec Local Signing
+[ext]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+CFG
+cd /tmp && /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout fr.key -out fr.pem -days 3650 -config fr.cfg
+/usr/bin/openssl pkcs12 -export -inkey fr.key -in fr.pem -out fr.p12 -passout pass:floatrec -name "FloatRec Local Signing"
+security import fr.p12 -k ~/Library/Keychains/login.keychain-db -P floatrec -T /usr/bin/codesign
+rm fr.key fr.p12 fr.pem fr.cfg
+```
+
+憑證在鑰匙圈會顯示「不受信任」，這是正常的，不影響簽章。建好之後重新編譯，再授權最後一次就好。
 
 ### Windows（Windows 10/11）
 

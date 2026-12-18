@@ -11,7 +11,35 @@ import numpy as np
 
 SR = 16000  # 錄音、混音、轉文字一律用 16kHz 單聲道
 MODEL = "large-v3-turbo"
-PROMPT = "以下是繁體中文的會議內容，可能會夾雜 English 單字，請使用標點符號。"
+# 共用設定：repo 的 shared/（打包後在 exe 旁的 _internal/shared）
+SHARED = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "shared"
+
+
+def config_lines(name: str) -> list[str]:
+    try:
+        text = (SHARED / name).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+
+
+def build_prompt() -> str:
+    base = "".join(config_lines("prompt.txt")) or "以下是繁體中文的會議內容，請使用標點符號。"
+    words = config_lines("hotwords.txt")
+    return base + ("相關詞彙：" + "、".join(words) + "。" if words else "")
+
+
+def load_corrections() -> list[tuple[str, str]]:
+    pairs = []
+    for line in config_lines("corrections.tsv"):
+        f = line.split("\t")
+        if len(f) >= 2 and f[0]:
+            pairs.append((f[0], f[1]))
+    return pairs
+
+
+PROMPT = build_prompt()
+CORRECTIONS = load_corrections()
 HALLUCINATIONS = ["字幕", "Amara", "訂閱", "订阅", "點贊", "点赞", "謝謝觀看", "谢谢观看", "感謝收看"]
 
 
@@ -74,6 +102,8 @@ def cleanup(text: str, cc) -> str:
     t = cc.convert(text.strip())  # 漏出的簡體字 → 繁體
     for h, f in [(",", "，"), ("?", "？"), ("!", "！"), (":", "："), (";", "；")]:
         t = re.sub(r"(?<=[\u4e00-\u9fff])" + re.escape(h) + r"\s*", f, t)
+    for wrong, right in CORRECTIONS:
+        t = t.replace(wrong, right)
     return t
 
 
@@ -97,8 +127,10 @@ def transcribe(model, wav: Path, progress=lambda pct: None) -> str:
     from opencc import OpenCC
 
     cc = OpenCC("s2tw")
+    with wave.open(str(wav), "rb") as w:  # 自己讀 16kHz wav，不靠 PyAV 解碼
+        audio = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
     segments, info = model.transcribe(
-        str(wav), language="zh", initial_prompt=PROMPT, vad_filter=True, beam_size=5,
+        audio, language="zh", initial_prompt=PROMPT, vad_filter=True, beam_size=5,
     )
     lines, last = [], ""
     for seg in segments:
@@ -116,22 +148,26 @@ def transcribe(model, wav: Path, progress=lambda pct: None) -> str:
     return "\n".join(lines)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == "--selftest":
-        import tempfile
+def selftest(argv: list[str]) -> str:
+    """argv：wav 檔路徑…［--model 名稱］。成功回傳逐字稿，失敗丟例外。"""
+    import tempfile
 
-        args = sys.argv[2:]
-        model_name = MODEL
-        if "--model" in args:
-            i = args.index("--model")
-            model_name = args[i + 1]
-            args = args[:i] + args[i + 2 :]
-        tmp = Path(tempfile.mkdtemp())
-        mix_to_mp3([Path(a) for a in args], tmp / "out.mp3", tmp / "mix.wav")
-        assert (tmp / "out.mp3").stat().st_size > 1000, "mp3 太小"
-        text = transcribe(load_model(model_name), tmp / "mix.wav")
-        print(text)
-        assert text.strip(), "逐字稿是空的"
+    model_name = MODEL
+    if "--model" in argv:
+        i = argv.index("--model")
+        model_name = argv[i + 1]
+        argv = argv[:i] + argv[i + 2 :]
+    tmp = Path(tempfile.mkdtemp())
+    mix_to_mp3([Path(a) for a in argv], tmp / "out.mp3", tmp / "mix.wav")
+    assert (tmp / "out.mp3").stat().st_size > 1000, "mp3 太小"
+    text = transcribe(load_model(model_name), tmp / "mix.wav")
+    assert text.strip(), "逐字稿是空的"
+    return text
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        print(selftest(sys.argv[2:]))
         print("SELFTEST OK")
     else:
         print(__doc__)

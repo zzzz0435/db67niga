@@ -1,0 +1,51 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: FloatRec-Windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安裝套件
+        run: pip install -r requirements.txt pyinstaller
+      - name: 核心自我測試（Python）
+        run: python core.py --selftest tests/system.wav tests/mic.wav --model base
+      - name: 打包 exe
+        run: >
+          pyinstaller --noconfirm --windowed --name FloatRec
+          --collect-all faster_whisper --collect-all ctranslate2 --collect-data opencc
+          --add-data "../shared;shared" app.py
+      - name: exe 自我測試
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/FloatRec/FloatRec.exe -ArgumentList '--selftest','tests/system.wav','tests/mic.wav','--model','base' -Wait -PassThru
+          Get-Content selftest.log
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatRec-Windows
+          path: FloatRec-Windows/dist/FloatRec
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 編譯 Mac 版
+        run: ./FloatRec/build.sh
+      - name: 壓縮
+        run: cd FloatRec && ditto -c -k --keepParent FloatRec.app FloatRec-Mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatRec-Mac
+          path: FloatRec/FloatRec-Mac.zip

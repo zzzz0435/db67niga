@@ -1,2 +1,10 @@
 FloatRec/FloatRec.app/
+FloatRec/FloatRec-Mac.zip
 .DS_Store
+__pycache__/
+*.pyc
+FloatRec-Windows/build/
+FloatRec-Windows/dist/
+FloatRec-Windows/*.spec
+selftest.log
+*.mp3

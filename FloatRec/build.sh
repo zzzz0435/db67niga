@@ -20,5 +20,6 @@ cat > $APP/Contents/Info.plist <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>FloatRec 需要麥克風來錄下你在會議中的聲音。</string>
 </dict></plist>
 PLIST
+mkdir -p $APP/Contents/Resources && cp -R ../shared $APP/Contents/Resources/
 codesign --force --sign - $APP
 echo "Built $(pwd)/$APP"

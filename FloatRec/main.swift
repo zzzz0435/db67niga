@@ -11,7 +11,23 @@ let supportDir = home.appendingPathComponent("Library/Application Support/FloatR
 let tmpDir = supportDir.appendingPathComponent("tmp")
 let outDir = home.appendingPathComponent("Documents/FloatRec 會議錄音")
 let modelPath = supportDir.appendingPathComponent("ggml-large-v3-turbo.bin").path
-let initialPrompt = "以下是繁體中文的會議內容，可能會夾雜 English 單字，請使用標點符號。"
+// 共用設定（repo 的 shared/，打包時複製進 App）：提示詞、熱詞、錯字修正表
+let sharedDir = Bundle.main.resourceURL!.appendingPathComponent("shared")
+func configLines(_ name: String) -> [String] {
+    let s = (try? String(contentsOf: sharedDir.appendingPathComponent(name), encoding: .utf8)) ?? ""
+    return s.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+}
+let initialPrompt: String = {
+    let base = configLines("prompt.txt").joined()
+    let words = configLines("hotwords.txt")
+    let p = base.isEmpty ? "以下是繁體中文的會議內容，請使用標點符號。" : base
+    return words.isEmpty ? p : p + "相關詞彙：" + words.joined(separator: "、") + "。"
+}()
+let corrections: [(String, String)] = configLines("corrections.tsv").compactMap {
+    let f = $0.components(separatedBy: "\t")
+    return f.count >= 2 && !f[0].isEmpty ? (f[0], f[1]) : nil
+}
 let hallucinations = ["字幕", "Amara", "訂閱", "订阅", "點贊", "点赞", "謝謝觀看", "谢谢观看", "感謝收看"]
 
 func tool(_ name: String) -> String {
@@ -83,7 +99,7 @@ final class MeetingRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     let q = DispatchQueue(label: "floatrec.capture")
     var onError: ((String) -> Void)?
 
-    func start() async throws {
+    func start(includeMic: Bool) async throws {
         try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         sys = try TrackWriter(tmpDir.appendingPathComponent("system.m4a"))
         mic = try TrackWriter(tmpDir.appendingPathComponent("mic.m4a"))
@@ -93,7 +109,7 @@ final class MeetingRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         let cfg = SCStreamConfiguration()
         cfg.capturesAudio = true
         cfg.excludesCurrentProcessAudio = true
-        cfg.captureMicrophone = true
+        cfg.captureMicrophone = includeMic
         cfg.sampleRate = 48000
         cfg.channelCount = 2
         cfg.width = 2; cfg.height = 2                       // 不需要畫面，給最小值省資源
@@ -101,7 +117,7 @@ final class MeetingRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
         try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: q)
-        try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: q)
+        if includeMic { try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: q) }
         try await s.startCapture()
         stream = s
     }
@@ -145,6 +161,7 @@ func cleanup(_ s: String) -> String {
     for (h, f) in [(",", "，"), ("?", "？"), ("!", "！"), (":", "："), (";", "；")] {
         t = t.replacingOccurrences(of: "(?<=[\\p{Han}])\\" + h + "\\s*", with: f, options: .regularExpression)
     }
+    for (wrong, right) in corrections { t = t.replacingOccurrences(of: wrong, with: right) }
     return t
 }
 
@@ -187,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let button = NSButton()
     let label = NSTextField(labelWithString: "")
     let recorder = MeetingRecorder()
+    var includeMic = UserDefaults.standard.object(forKey: "includeMic") as? Bool ?? true
     var recording = false
     var busy = false
     var timer: Timer?
@@ -238,6 +256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let open = NSMenuItem(title: "打開錄音資料夾", action: #selector(openFolder), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
+        let micItem = NSMenuItem(title: "同時錄我的麥克風", action: #selector(toggleMic(_:)), keyEquivalent: "")
+        micItem.target = self
+        micItem.state = includeMic ? .on : .off
+        menu.addItem(micItem)
         let quit = NSMenuItem(title: "結束 FloatRec", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
@@ -268,6 +290,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         label.stringValue = text
     }
 
+    @objc func toggleMic(_ item: NSMenuItem) {
+        includeMic.toggle()
+        item.state = includeMic ? .on : .off
+        UserDefaults.standard.set(includeMic, forKey: "includeMic")
+    }
+
     @objc func openFolder() { NSWorkspace.shared.open(outDir) }
 
     @objc func toggle() {
@@ -279,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         busy = true
         Task { @MainActor in
             do {
-                try await recorder.start()
+                try await recorder.start(includeMic: includeMic)
                 busy = false
                 recording = true
                 startedAt = Date()

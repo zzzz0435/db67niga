@@ -118,6 +118,7 @@ def cleanup(text: str, cc) -> str:
     t = cc.convert(text.strip())  # 漏出的簡體字 → 繁體
     for h, f in [(",", "，"), ("?", "？"), ("!", "！"), (":", "："), (";", "；")]:
         t = re.sub(r"(?<=[\u4e00-\u9fff])" + re.escape(h) + r"\s*", f, t)
+    t = re.sub(r"^[\u4e00-\u9fff]{2,4}[：:]\s*", "", t)  # Whisper 自己加的說話者標籤，如「記者：」
     for wrong, right in CORRECTIONS:
         t = t.replace(wrong, right)
     return t

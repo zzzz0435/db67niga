@@ -56,38 +56,62 @@ func run(_ path: String, _ args: [String], onErr: ((String) -> Void)? = nil) -> 
 
 // MARK: - 錄音（ScreenCaptureKit：系統聲音 + 麥克風）
 
+/// 一條錄音軌，寫成 caf。系統聲音在沒聲音時不會送資料，各軌的時間戳也不同基準，
+/// 所以一律用「實際收到的時間」對齊：落後超過 0.2 秒就補靜音（Windows 版同樣做法）。
 final class TrackWriter {
     let url: URL
-    let writer: AVAssetWriter
-    var input: AVAssetWriterInput?
-    init(_ url: URL) throws {
+    let t0: CFAbsoluteTime
+    var file: AVAudioFile?
+    var written: AVAudioFramePosition = 0
+
+    init(_ url: URL, t0: CFAbsoluteTime) {
         self.url = url
+        self.t0 = t0
         try? fm.removeItem(at: url)
-        writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
     }
-    func append(_ sb: CMSampleBuffer, sessionStart: CMTime) {
-        if input == nil {
-            guard let fmt = sb.formatDescription,
-                  let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee else { return }
+
+    func append(_ sb: CMSampleBuffer) {
+        guard let desc = sb.formatDescription,
+              var asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+              let fmt = AVAudioFormat(streamDescription: &asbd) else { return }
+        let n = AVAudioFrameCount(sb.numSamples)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n) else { return }
+        buf.frameLength = n
+        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sb, at: 0, frameCount: Int32(n),
+                                                           into: buf.mutableAudioBufferList) == noErr else { return }
+        if file == nil {
             let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: asbd.mSampleRate,
-                AVNumberOfChannelsKey: min(Int(asbd.mChannelsPerFrame), 2), AVEncoderBitRateKey: 128_000,
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: fmt.sampleRate,
+                AVNumberOfChannelsKey: fmt.channelCount, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
             ]
-            let inp = AVAssetWriterInput(mediaType: .audio, outputSettings: settings, sourceFormatHint: fmt)
-            inp.expectsMediaDataInRealTime = true
-            writer.add(inp)
-            writer.startWriting()
-            writer.startSession(atSourceTime: sessionStart)
-            input = inp
+            file = try? AVAudioFile(forWriting: url, settings: settings,
+                                    commonFormat: fmt.commonFormat, interleaved: fmt.isInterleaved)
         }
-        if let input, input.isReadyForMoreMediaData { input.append(sb) }
+        guard let file else { return }
+        let rate = fmt.sampleRate
+        let expected = AVAudioFramePosition((CFAbsoluteTimeGetCurrent() - t0) * rate) - AVAudioFramePosition(n)
+        var gap = expected - written
+        if gap > AVAudioFramePosition(rate * 0.2) {
+            while gap > 0 {
+                let chunk = AVAudioFrameCount(min(gap, AVAudioFramePosition(rate * 10)))
+                guard let z = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else { break }
+                z.frameLength = chunk
+                for b in UnsafeMutableAudioBufferListPointer(z.mutableAudioBufferList) {
+                    if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) }
+                }
+                try? file.write(from: z)
+                written += AVAudioFramePosition(chunk)
+                gap -= AVAudioFramePosition(chunk)
+            }
+        }
+        try? file.write(from: buf)
+        written += AVAudioFramePosition(n)
     }
-    /// 回傳有內容的檔案
-    func finish() async -> URL? {
-        guard let input else { return nil }
-        input.markAsFinished()
-        await writer.finishWriting()
-        return writer.status == .completed ? url : nil
+
+    /// 關檔，回傳有內容的檔案
+    func finish() -> URL? {
+        file = nil
+        return written > 0 ? url : nil
     }
 }
 
@@ -95,15 +119,14 @@ final class MeetingRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
     var sys: TrackWriter!
     var mic: TrackWriter!
-    var sessionStart: CMTime?
     let q = DispatchQueue(label: "floatrec.capture")
     var onError: ((String) -> Void)?
 
     func start(includeMic: Bool) async throws {
         try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        sys = try TrackWriter(tmpDir.appendingPathComponent("system.m4a"))
-        mic = try TrackWriter(tmpDir.appendingPathComponent("mic.m4a"))
-        sessionStart = nil
+        let t0 = CFAbsoluteTimeGetCurrent()
+        sys = TrackWriter(tmpDir.appendingPathComponent("system.caf"), t0: t0)
+        mic = TrackWriter(tmpDir.appendingPathComponent("mic.caf"), t0: t0)
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else { throw NSError(domain: "FloatRec", code: 1) }
         let cfg = SCStreamConfiguration()
@@ -124,8 +147,7 @@ final class MeetingRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type != .screen, sb.isValid, sb.numSamples > 0 else { return }
-        if sessionStart == nil { sessionStart = sb.presentationTimeStamp }
-        (type == .audio ? sys : mic).append(sb, sessionStart: sessionStart!)
+        (type == .audio ? sys : mic).append(sb)
     }
 
     func stream(_ s: SCStream, didStopWithError error: Error) {
@@ -137,8 +159,10 @@ final class MeetingRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = nil
         q.sync {}  // 等最後的 buffer 寫完
         var files: [URL] = []
-        if let u = await sys.finish() { files.append(u) }
-        if let u = await mic.finish() { files.append(u) }
+        q.sync {
+            if let u = sys.finish() { files.append(u) }
+            if let u = mic.finish() { files.append(u) }
+        }
         return files
     }
 }
@@ -161,6 +185,7 @@ func cleanup(_ s: String) -> String {
     for (h, f) in [(",", "，"), ("?", "？"), ("!", "！"), (":", "："), (";", "；")] {
         t = t.replacingOccurrences(of: "(?<=[\\p{Han}])\\" + h + "\\s*", with: f, options: .regularExpression)
     }
+    t = t.replacingOccurrences(of: "^\\p{Han}{2,4}[：:]\\s*", with: "", options: .regularExpression)
     for (wrong, right) in corrections { t = t.replacingOccurrences(of: wrong, with: right) }
     return t
 }

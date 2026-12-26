@@ -1,7 +1,8 @@
 """FloatRec for Windows：會議錄音懸浮視窗。
 
 按按鈕或 Ctrl+Alt+Space 開始／停止。同時錄電腦播放的聲音（WASAPI loopback，會議對方）
-和麥克風（自己，可在右鍵選單關閉），結束後輸出 mp3 + 附時間戳的逐字稿 txt。
+和麥克風（自己，可在右鍵選單關閉）。錄音中逐字稿即時顯示在下方的小視窗，停止後自動複製，
+並存成 mp3 + 附時間戳的 txt。
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -12,6 +13,7 @@ import shutil
 import threading
 import time
 import tkinter as tk
+import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -152,12 +154,59 @@ def hotkey_thread(events: queue.Queue):
             events.put(("toggle", None))
 
 
+# ---------------------------------------------------------------- Windows 視窗與拖曳
+
+def no_activate(win):
+    """點視窗時不搶會議軟體的焦點。"""
+    u = ctypes.windll.user32
+    win.update_idletasks()
+    hwnd = wt.HWND(u.GetAncestor(wt.HWND(win.winfo_id()), 2))  # GA_ROOT
+    u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000)  # WS_EX_NOACTIVATE
+
+
+def work_area(win) -> tuple[int, int, int, int]:
+    """視窗所在螢幕的可用範圍（扣掉工作列）：左、上、右、下。"""
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wt.DWORD), ("monitor", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+
+    u = ctypes.windll.user32
+    u.MonitorFromWindow.restype = wt.HMONITOR
+    info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+    u.GetMonitorInfoW(wt.HMONITOR(u.MonitorFromWindow(wt.HWND(win.winfo_id()), 2)), ctypes.byref(info))
+    return info.work.left, info.work.top, info.work.right, info.work.bottom
+
+
+def drag_file(win, path: Path):
+    """用 Windows Shell 把檔案拖到其他程式（只允許複製），放開滑鼠才返回。"""
+    guid = lambda g: (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(g).bytes_le)
+    ole, shell = ctypes.OleDLL("ole32"), ctypes.OleDLL("shell32")
+    release = lambda p: ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(
+        ctypes.cast(ctypes.cast(p, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))[2])(p)
+    ole.OleInitialize(None)
+    item, data = ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        shell.SHCreateItemFromParsingName(ctypes.c_wchar_p(str(path)), None,
+                                          guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), ctypes.byref(item))
+        vtable = ctypes.cast(ctypes.cast(item, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        # IShellItem::BindToHandler(BHID_DataObject) → IDataObject
+        ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                           ctypes.c_void_p)(vtable[3])(
+            item, None, guid("b8c0bd9f-ed24-455c-83e6-d5390c4fe8c4"),
+            guid("0000010e-0000-0000-c000-000000000046"), ctypes.addressof(data))
+        ctypes.windll.user32.ReleaseCapture()  # Tk 按下滑鼠時抓著游標，要先放掉
+        shell.SHDoDragDrop(wt.HWND(win.winfo_id()), data, None, 1, ctypes.byref(wt.DWORD()))  # 1 = 複製
+    finally:
+        for p in (data, item):
+            if p:
+                release(p)
+        ole.OleUninitialize()
+
+
 # ---------------------------------------------------------------- 懸浮視窗
 
 class App:
     BG, FG = "#2b2b2e", "#f2f2f2"
-    W, H = 250, 48  # 平常
-    CW, CH = 400, 106  # 錄音中（含字幕）
+    W, H = 250, 48
 
     def __init__(self):
         self.settings = self.load_settings()
@@ -184,12 +233,8 @@ class App:
         self.btn.bind("<Button-1>", lambda e: self.toggle())
         self.label = tk.Label(root, bg=self.BG, fg=self.FG, font=("Microsoft JhengHei UI", 10, "bold"), anchor="w")
         self.label.place(x=50, y=13, width=192)
-        # 錄音時視窗往下展開，顯示最新兩句即時字幕
-        self.caption = tk.Label(root, bg=self.BG, fg="#d8d8d8", font=("Microsoft JhengHei UI", 10),
-                                anchor="nw", justify="left", wraplength=self.CW - 24)
-        self.caption.place(x=12, y=self.H, width=self.CW - 24, height=self.CH - self.H - 6)
 
-        for w in (root, self.label, self.caption):
+        for w in (root, self.label):
             w.bind("<ButtonPress-1>", self.drag_start)
             w.bind("<B1-Motion>", self.drag_move)
             w.bind("<ButtonRelease-1>", lambda e: self.save_settings())
@@ -203,6 +248,8 @@ class App:
         self.menu.add_separator()
         self.menu.add_command(label="結束 FloatRec", command=self.quit)
 
+        self.build_text_panel()
+        root.bind("<Map>", lambda e: no_activate(root))  # 太早設會在視窗出現時被 Tk 重設
         self.set_idle(f"{HOTKEY_TEXT} 開始錄會議")
         threading.Thread(target=hotkey_thread, args=(self.events,), daemon=True).start()
         threading.Thread(target=self.load_whisper, daemon=True).start()
@@ -217,8 +264,76 @@ class App:
         finally:
             self.whisper_done.set()
 
-    def resize(self, w: int, h: int):
-        self.root.geometry(f"{w}x{h}+{self.root.winfo_x()}+{self.root.winfo_y()}")
+    # --- 逐字稿小視窗
+    def build_text_panel(self):
+        self.last_text, self.mp3 = "", None
+        self.panel = panel = tk.Toplevel(self.root, bg=self.BG)
+        panel.withdraw()
+        panel.overrideredirect(True)
+        panel.attributes("-topmost", True)
+        font = ("Microsoft JhengHei UI", 9)
+        style = dict(bg="#46464a", fg=self.FG, font=font, padx=8, pady=2)
+        button = dict(style, relief="flat", bd=0, activebackground="#5a5a5f", activeforeground=self.FG,
+                      disabledforeground="#8a8a8e", takefocus=0)
+        head = tk.Frame(panel, bg=self.BG)
+        head.pack(fill="x", padx=10, pady=(8, 4))
+        tk.Label(head, text="逐字稿", bg=self.BG, fg="#a8a8ac", font=font).pack(side="left")
+        self.mp3_drag = tk.Label(head, text="♪ mp3（拖曳）", cursor="hand2", **style)  # 存好 mp3 才顯示
+        self.mp3_drag.bind("<B1-Motion>", self.drag_mp3)
+        tk.Button(head, text="✕", command=panel.withdraw, **button).pack(side="right")
+        self.copy_btn = tk.Button(head, text="複製", command=self.copy_text, **button)
+        self.copy_btn.pack(side="right", padx=6)
+        body = tk.Frame(panel, bg=self.BG)
+        body.pack(fill="both", expand=True, padx=(10, 4), pady=(0, 8))
+        bar = tk.Scrollbar(body)
+        bar.pack(side="right", fill="y")
+        self.text = tk.Text(body, bg=self.BG, fg=self.FG, font=("Microsoft JhengHei UI", 11), wrap="char", bd=0,
+                            highlightthickness=0, state="disabled", cursor="arrow", yscrollcommand=bar.set,
+                            width=1, height=1)
+        self.text.pack(side="left", fill="both", expand=True)
+        bar.config(command=self.text.yview)
+        no_activate(panel)
+
+    def place_text_panel(self):
+        """放在懸浮按鈕正下方；太靠螢幕底部就放上方。"""
+        scale = self.root.winfo_fpixels("1i") / 96
+        w, h = int(380 * scale), int(190 * scale)
+        left, top, right, bottom = work_area(self.root)
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        below = y + self.H + 8
+        self.panel.geometry(f"{w}x{h}+{max(left, min(x, right - w))}+{below if below + h <= bottom else y - 8 - h}")
+
+    def show_text(self, text: str, placeholder: bool = False):
+        self.text.config(state="normal", fg="#a8a8ac" if placeholder else self.FG)
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.config(state="disabled")
+        self.text.see("end")
+        self.last_text = "" if placeholder else text
+        self.copy_btn.config(state="normal" if self.last_text else "disabled")
+        self.place_text_panel()
+        self.panel.deiconify()
+
+    def set_clipboard(self, text: str):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    def copy_text(self):
+        self.set_clipboard(self.last_text)
+        self.copy_btn.config(text="已複製")
+        self.root.after(1500, lambda: self.copy_btn.config(text="複製"))
+
+    def set_mp3(self, path: Path | None):
+        self.mp3 = path
+        self.mp3_drag.pack(side="left", padx=8) if path else self.mp3_drag.pack_forget()
+
+    def drag_mp3(self, e):
+        if not self.mp3:
+            return
+        try:
+            drag_file(self.mp3_drag, self.mp3)
+        except OSError:  # 例如檔案已經被刪掉或搬走
+            self.set_idle("找不到 mp3 檔", "#ff9f0a")
 
     # --- 設定、拖曳、選單
     def load_settings(self) -> dict:
@@ -237,6 +352,9 @@ class App:
 
     def drag_move(self, e):
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+        if self.panel.winfo_viewable():
+            self.root.update_idletasks()
+            self.place_text_panel()
 
     def show_menu(self, e):
         self.menu.tk_popup(e.x_root, e.y_root)
@@ -251,6 +369,7 @@ class App:
             self.recorder.stop()
         if self.whisper:
             self.whisper.close()
+        self.whisper_done.set()  # 正在存檔的話不要再等模型，存完 mp3 就結束
         self.save_settings()
         self.root.destroy()
 
@@ -285,12 +404,21 @@ class App:
                 if kind == "toggle":
                     self.toggle()
                 elif kind == "status":
-                    self.set_busy(val) if self.busy else self.set_idle(val)
+                    if not self.recording:
+                        self.set_busy(val) if self.busy else self.set_idle(val)
                 elif kind == "done":
                     self.done(*val)
                 elif kind == "caption":
-                    self.captions = (getattr(self, "captions", []) + [val])[-2:]
-                    self.caption.config(text="\n".join(self.captions))
+                    if self.recording:
+                        self.show_text(*val)
+                elif kind == "text":  # 停止後的全文：先給文字，mp3 還在背景存
+                    if val:
+                        self.show_text(val)
+                        self.set_clipboard(val)
+                        self.set_busy("✓ 已複製，存檔中…")
+                    else:
+                        self.show_text("沒聽到內容" if val == "" else "轉文字失敗，錄音仍會存成 mp3。", True)
+                        self.set_busy("存 mp3…")
                 elif kind == "ready":
                     if not self.recording and not self.busy:
                         self.set_idle(f"✓ 轉文字用 {val}", "#30d158")
@@ -309,7 +437,7 @@ class App:
         self.stop() if self.recording else self.start()
 
     def start(self):
-        self.live, self.live_error, self.captions = core.Live(lambda t: self.events.put(("caption", t))), None, []
+        self.live, self.live_error = core.Live(lambda t: self.events.put(("caption", (t,)))), None
         try:
             self.recorder.start(self.mic_var.get(), sink=self.live.add)
         except Exception as e:
@@ -317,8 +445,8 @@ class App:
             return
         self.recording = True
         self.started = time.monotonic()
-        self.caption.config(text="（字幕會在講話停頓時出現）" if self.whisper else "（模型還在載入，停止後再轉文字）")
-        self.resize(self.CW, self.CH)
+        self.set_mp3(None)
+        self.show_text("聆聽中…" if self.whisper else "模型載入中，載好後會自動開始轉文字…", True)
         self.live_thread = threading.Thread(target=self.live_loop, args=(self.live, self.recorder.t0), daemon=True)
         self.live_thread.start()
         self.stamp = datetime.now().strftime("%Y-%m-%d %H.%M.%S")  # 同一分鐘錄兩次不會互相覆蓋
@@ -335,63 +463,67 @@ class App:
                         pass
                 except Exception as e:  # GPU 出錯：錄音照常，停止後改成整段重轉
                     self.live_error = e
-                    self.events.put(("caption", f"（即時字幕中斷：{e}）"))
+                    self.events.put(("caption", ("即時轉文字中斷，停止後會整段重轉。", True)))
             time.sleep(0.3)
 
     def stop(self):
         self.recording = False
         self.busy = True
-        self.resize(self.W, self.H)
-        self.set_busy("輸出 mp3…")
+        self.set_busy("轉文字中…")
         try:
             files = self.recorder.stop()
         except Exception as e:  # 不擋下來的話 busy 永遠是 True，按鈕就再也按不動
-            self.done(f"停止失敗：{e}", "#ff453a", None, "")
+            self.done(f"停止失敗：{e}", "#ff453a", None)
             return
-        threading.Thread(target=self.process, args=(files, self.stamp, self.live), daemon=True).start()
+        # 不是 daemon：這時按「結束」也會先把 mp3 存完
+        threading.Thread(target=self.process, args=(files, self.stamp, self.live)).start()
 
     def process(self, files: list[Path], stamp: str, live: core.Live):
-        """在背景執行：混音 → mp3 → 把還沒轉的最後一段轉完。"""
-        status = lambda t: self.events.put(("status", t))
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        mp3, txt = OUT_DIR / f"{stamp}.mp3", OUT_DIR / f"{stamp}.txt"
-        mix = TMP / "mix.wav"
-        try:
-            if not files:
-                raise RuntimeError("沒有錄到聲音")
-            core.mix_to_mp3(files, mp3, mix)
-        except Exception as e:
-            self.events.put(("done", (f"輸出失敗：{e}", "#ff453a", None, "")))
-            return
+        """在背景執行：先把剩下的最後一段轉完、顯示文字，再存 mp3 和 txt。"""
+        put = self.events.put
+        mp3, txt, mix = OUT_DIR / f"{stamp}.mp3", OUT_DIR / f"{stamp}.txt", TMP / "mix.wav"
+        text, saved = None, False
         try:
             self.live_thread.join()
             if not self.whisper_done.is_set():
-                status("等模型載入…")
+                put(("status", "等模型載入…"))
                 self.whisper_done.wait()
             if self.whisper is None:
                 raise RuntimeError("轉文字引擎沒有載入")
-            status("轉文字中…")
-            if self.live_error:
-                text = core.transcribe(self.whisper, mix)
-            else:
-                text = live.finish(self.whisper)
-            txt.write_text(text, encoding="utf-8")
-        except Exception as e:
-            self.events.put(("done", ("mp3 已存，轉文字失敗", "#ff9f0a", mp3, "")))
+            if not self.live_error:
+                try:
+                    live.finish(self.whisper)
+                except Exception as e:
+                    self.live_error = e
+            if self.live_error:  # 備案：先存好 mp3，再整段重轉
+                OUT_DIR.mkdir(parents=True, exist_ok=True)
+                core.mix_to_mp3(files, mp3, mix)
+                saved = True
+                live = core.transcribe(self.whisper, mix)
+            text = live.text()
+        except Exception:
+            pass  # text 保持 None，下面顯示「轉文字失敗」
+        put(("text", text))
+        try:
+            OUT_DIR.mkdir(parents=True, exist_ok=True)
+            if text:
+                txt.write_text(live.stamped(), encoding="utf-8")
+            if not files:
+                raise RuntimeError("沒有錄到聲音")
+            if not saved:
+                core.mix_to_mp3(files, mp3, mix)
+        except Exception as e:  # 不刪暫存的 wav，下次錄音前還救得回來
+            put(("done", (f"存檔失敗：{e}", "#ff453a", None)))
             return
-        finally:
-            shutil.rmtree(TMP, ignore_errors=True)
-        msg = "✓ 完成，逐字稿已複製" if text else "✓ mp3 已存（沒聽到內容）"
-        self.events.put(("done", (msg, "#30d158", txt if text else mp3, text)))
+        shutil.rmtree(TMP, ignore_errors=True)
+        msg, color = ("mp3 已存，轉文字失敗", "#ff9f0a") if text is None else \
+            ("✓ 已複製逐字稿" if text else "✓ mp3 已存", "#30d158")
+        put(("done", (msg, color, mp3)))
 
-    def done(self, msg: str, color: str, reveal: Path | None, text: str):
+    def done(self, msg: str, color: str, mp3: Path | None):
         self.busy = False
-        if text:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(text)
+        self.set_mp3(mp3)
         self.set_idle(msg, color)
-        if reveal:
-            os.system(f'explorer /select,"{reveal}"')
         self.root.after(5000, lambda: (not self.recording and not self.busy)
                         and self.set_idle(f"{HOTKEY_TEXT} 開始錄會議"))
 

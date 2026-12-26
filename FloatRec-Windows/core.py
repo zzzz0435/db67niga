@@ -115,13 +115,26 @@ def mix_to_mp3(wavs: list[Path], mp3: Path, mix_wav: Path, block: int = SR * 10)
 
 
 def cleanup(text: str, cc) -> str:
-    t = cc.convert(text.strip())  # 漏出的簡體字 → 繁體
+    # whisper-server 偶爾把全形標點切成兩半變成「\ufffd」：夾在中文字之間當逗號，其他去掉
+    t = re.sub(r"(?<=[\u4e00-\u9fff])\ufffd+(?=[\u4e00-\u9fff])", "，", text).replace("\ufffd", "")
+    t = cc.convert(t.strip())  # 漏出的簡體字 → 繁體
     for h, f in [(",", "，"), ("?", "？"), ("!", "！"), (":", "："), (";", "；")]:
         t = re.sub(r"(?<=[\u4e00-\u9fff])" + re.escape(h) + r"\s*", f, t)
     t = re.sub(r"^[\u4e00-\u9fff]{2,4}[：:]\s*", "", t)  # Whisper 自己加的說話者標籤，如「記者：」
     for wrong, right in CORRECTIONS:
         t = t.replace(wrong, right)
     return t
+
+
+def join_chunks(texts: list[str]) -> str:
+    """接成一段好讀的文字；段落交界常出現「，。」這種連續標點，只留第一個。"""
+    return re.sub(r"([，。、？！])[，。、？！]+", r"\1", "".join(texts))
+
+
+def end_sentence(text: str) -> str:
+    """整份逐字稿最後的逗號改成句號。"""
+    t = text.rstrip("，、, \n")
+    return t + "。" if t and t[-1] not in "。？！?!" else t
 
 
 def ensure_model(name: str, status=print) -> Path:
@@ -178,6 +191,7 @@ class Whisper:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         _kill_with_parent(self.proc)
+        self.lock = threading.Lock()
         deadline = time.monotonic() + 300
         while True:
             if self.proc.poll() is not None:
@@ -190,7 +204,7 @@ class Whisper:
                     self.close()
                     raise RuntimeError("whisper-server 啟動逾時")
                 time.sleep(0.3)
-        self.lock = threading.Lock()
+        self.segments(np.zeros(SR, np.float32), "")  # 暖機：第一次錄音才會和之後一樣快
 
     @property
     def device(self) -> str:
@@ -216,7 +230,7 @@ class Whisper:
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/inference", body,
                                      {"Content-Type": f"multipart/form-data; boundary={b}"})
         with self.lock, urllib.request.urlopen(req, timeout=600) as r:
-            res = json.load(r)
+            res = json.loads(r.read().decode("utf-8", "replace"))
         if "error" in res:
             raise RuntimeError(res["error"])
         return [(s["start"], s["text"]) for s in res.get("segments", [])]
@@ -226,7 +240,7 @@ class Whisper:
             self.proc.terminate()
 
 
-MIN_CHUNK, MAX_CHUNK, PAUSE = SR * 3, SR * 20, int(SR * 0.4)
+MIN_CHUNK, MAX_CHUNK, PAUSE, SHORT_PAUSE = SR * 3, SR * 20, int(SR * 0.4), int(SR * 0.25)
 FRAME = SR // 50  # 20ms
 SILENT = 0.004  # 約 -48 dBFS，整段都比這小就當沒聲音，不送去辨識（避免 Whisper 對著靜音亂編字幕）
 
@@ -239,16 +253,15 @@ def find_cut(x: np.ndarray, final: bool = False) -> int | None:
     if n < MIN_CHUNK:
         return None
     rms = np.sqrt(np.mean(x[: n // FRAME * FRAME].reshape(-1, FRAME) ** 2, axis=1))
-    loud = np.percentile(rms, 90)
-    if loud < SILENT:
-        return n  # 整段都安靜：直接丟掉
-    quiet = rms < max(SILENT, 0.15 * loud)
-    need = PAUSE // FRAME
-    run = 0
-    for i in range(len(quiet) - 1, MIN_CHUNK // FRAME - 1, -1):  # 從後面往前找
-        run = run + 1 if quiet[i] else 0
-        if run >= need:
-            return (i + need // 2) * FRAME
+    if (rms < SILENT).all():
+        return n  # 整段都安靜：直接丟掉（有一點聲音就不能丟，可能是剛開口的第一個字）
+    quiet = rms < max(SILENT, 0.15 * np.percentile(rms, 90))
+    for pause in (PAUSE, SHORT_PAUSE) if n >= SR * 10 else (PAUSE,):  # 超過 10 秒，短一點的停頓也算
+        need, run = pause // FRAME, 0
+        for i in range(len(quiet) - 1, MIN_CHUNK // FRAME - 1, -1):  # 從後面往前找
+            run = run + 1 if quiet[i] else 0
+            if run >= need:
+                return (i + need // 2) * FRAME
     if n >= MAX_CHUNK:
         w = SR // 5  # 太久沒停頓（一直講）：切在最後 5 秒內最安靜的 0.2 秒
         tail = rms[(n - SR * 5) // FRAME :]
@@ -267,8 +280,8 @@ class Live:
         self.on_line = on_line
         self.buf = np.zeros(0, np.float32)
         self.offset = 0  # buf[0] 在整場錄音中的樣本位置
-        self.lines: list[str] = []
-        self.last = ""
+        self.lines: list[tuple[int, str]] = []  # (開始秒數, 文字)
+        self.last = ""  # 上一段的文字
         self.lock = threading.Lock()
 
     def add(self, start: int, x: np.ndarray):
@@ -294,30 +307,47 @@ class Live:
             chunk, start = self.buf[:cut].copy(), self.offset
             self.buf, self.offset = self.buf[cut:], self.offset + cut
         frames = chunk[: len(chunk) // FRAME * FRAME].reshape(-1, FRAME)
-        if len(frames) == 0 or np.percentile(np.sqrt(np.mean(frames**2, axis=1)), 90) < SILENT:
+        # 有聲音的時間不到 0.3 秒就不送：只有雜音時 Whisper 會幻聽。
+        # Mac 版門檻是 0.03，Windows 的麥克風常比較小聲，用那個值會漏掉真的說話
+        if np.count_nonzero(np.sqrt(np.mean(frames**2, axis=1)) > SILENT * 2) * FRAME < SR * 0.3:
             return True
-        for sec, text in whisper.segments(chunk, PROMPT + self.last[-60:]):  # 接上一句當上下文，斷句比較順
+        new: list[tuple[int, str]] = []
+        for sec, text in whisper.segments(chunk, PROMPT + self.last[-60:]):  # 接上一段當上下文，斷句比較順
             text = cleanup(text, self.cc)
-            if not text or text == self.last:
+            if not text or (new and text == new[-1][1]):
                 continue
             if len(text) < 30 and any(h in text for h in HALLUCINATIONS):
                 continue
-            self.last = text
-            s = int(start / SR + sec)
-            self.lines.append(f"[{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}] {text}")
-            self.on_line(text)
+            new.append((int(start / SR + sec), text))
+        chunk_text = "".join(t for _, t in new)
+        core = chunk_text.strip("，。、？！,.?! ")
+        if not core or (len(core) <= 15 and core in self.last):  # 短短一句又和上一段重複 → 幻聽
+            return True
+        self.last = chunk_text
+        self.lines += new
+        self.on_line(self.text())
         return True
 
-    def finish(self, whisper: "Whisper") -> str:
-        """把剩下還沒辨識的音訊全部轉完，回傳整份逐字稿。"""
+    def text(self) -> str:
+        """接成一段、不含時間戳（顯示和複製用）。"""
+        return join_chunks([t for _, t in self.lines])
+
+    def stamped(self) -> str:
+        """每行「[時:分:秒] 文字」（存 txt 用）。"""
+        return "\n".join(f"[{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}] {t}" for s, t in self.lines)
+
+    def finish(self, whisper: "Whisper") -> None:
+        """把剩下還沒辨識的音訊全部轉完。"""
         with self.lock:
             end = self.offset + len(self.buf)
         while self.step(end, whisper, final=True):
             pass
-        return "\n".join(self.lines)
+        if self.lines:
+            s, t = self.lines[-1]
+            self.lines[-1] = (s, end_sentence(t))
 
 
-def transcribe(whisper: Whisper, wav: Path) -> str:
+def transcribe(whisper: Whisper, wav: Path) -> Live:
     """整個檔案轉文字（邊錄邊轉失敗時的備案，也給自我測試用）。"""
     with wave.open(str(wav), "rb") as w:
         audio = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
@@ -328,7 +358,8 @@ def transcribe(whisper: Whisper, wav: Path) -> str:
         pos = min(len(audio), pos + SR)
         while live.step(pos, whisper):
             pass
-    return live.finish(whisper)
+    live.finish(whisper)
+    return live
 
 
 def _check_find_cut():
@@ -340,6 +371,39 @@ def _check_find_cut():
     assert find_cut(quiet(4)) == SR * 4, "整段靜音直接丟掉"
     assert find_cut(tone(10)) is None, "一直講但還沒到上限，繼續等"
     assert SR * 15 <= find_cut(tone(21)) <= SR * 21, "超過上限要強制切"
+    assert find_cut(np.concatenate([quiet(3), tone(0.1)])) is None, "剛開口的第一個字不能丟掉"
+    short = np.concatenate([tone(9), quiet(0.3), tone(1)])
+    assert SR * 9 <= find_cut(short) <= SR * 9.3, "超過 10 秒，0.3 秒的停頓也要切"
+    assert find_cut(short[SR * 2 :]) is None, "還沒 10 秒，0.3 秒的停頓不切"
+
+
+class _FakeWhisper:
+    """依序回傳準備好的文字，不用模型就能檢查文字整理。"""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    def segments(self, audio, prompt):
+        return [(0.0, self.replies.pop(0))]
+
+
+def _check_live():
+    tone = (0.3 * np.sin(np.arange(SR * 4) * 0.2)).astype(np.float32)
+    chunk = np.concatenate([tone, np.zeros(SR, np.float32)])
+    live = Live()
+    fake = _FakeWhisper("今天討論預算\ufffd大家好，", "。大家好", "下週交報告，")
+    for i in range(3):
+        live.add(i * len(chunk), chunk)
+        assert live.step((i + 1) * len(chunk), fake, final=True)
+    live.finish(fake)
+    # 半個標點變逗號、重複的短句丟掉、結尾變句號
+    assert live.text() == "今天討論預算，大家好，下週交報告。", live.text()
+    assert join_chunks(["好，", "。對"]) == "好，對"
+    assert end_sentence("確認，") == "確認。" and end_sentence("好嗎？") == "好嗎？" and end_sentence("") == ""
+    noise = Live()
+    noise.add(0, np.concatenate([tone[: SR // 10], np.zeros(SR * 4, np.float32)]))
+    noise.finish(_FakeWhisper())  # 只有 0.1 秒雜音：不該送去辨識（送了 pop 會丟例外）
+    assert noise.text() == ""
 
 
 def selftest(argv: list[str]) -> str:
@@ -347,6 +411,7 @@ def selftest(argv: list[str]) -> str:
     import tempfile
 
     _check_find_cut()
+    _check_live()
     model_name = MODEL
     if "--model" in argv:
         i = argv.index("--model")
@@ -358,7 +423,7 @@ def selftest(argv: list[str]) -> str:
     whisper = Whisper(model_name)
     try:
         t = time.monotonic()
-        text = transcribe(whisper, tmp / "mix.wav")
+        text = transcribe(whisper, tmp / "mix.wav").stamped()
         print(f"裝置：{whisper.device}，轉文字 {time.monotonic() - t:.1f} 秒")
     finally:
         whisper.close()
